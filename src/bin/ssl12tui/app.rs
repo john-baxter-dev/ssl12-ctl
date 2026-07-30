@@ -298,6 +298,31 @@ pub(crate) const NUM_OUT_ROWS: usize = OutRow::ALL.len();
 /// Pan nudge per `[`/`]` keypress, as a fraction of the −1..+1 pan range (10%).
 const PAN_STEP: f64 = 0.1;
 
+/// How long to wait between reopen attempts while the backend handle is dead. Slow enough that a
+/// genuinely unplugged device doesn't spin the enumerator, fast enough that a laptop resume feels
+/// self-healing. The *first* attempt after the loss is immediate (see [`App::try_reconnect`]), so a
+/// brief blip recovers without waiting out this interval.
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How to obtain a fresh backend after the current handle dies. `main` supplies one for the live
+/// USB device; the mock has none (it never fails, and there'd be nothing to reopen).
+///
+/// Note this runs **synchronously on the UI tick**: a successful reopen costs one FTDI open plus the
+/// version handshake, which is the same hitch the app already takes at startup. A device that
+/// enumerates but won't answer the handshake can stall a tick for as long as `Ssl12::handshake`'s
+/// read budget — acceptable for now, since the common resume cases are "not enumerated yet" (fails
+/// immediately) or "back and talking" (fast).
+pub(crate) type ReopenFn = Box<dyn FnMut() -> Result<Box<dyn Transport>, String>>;
+
+/// Live state of a reconnect-in-progress: the handle is dead and we're retrying [`ReopenFn`].
+pub(crate) struct Reconnect {
+    /// When the loss was noticed, so the recovery message can report how long it took.
+    since: Instant,
+    /// When the last reopen was attempted (`None` = none yet, so try immediately).
+    last_try: Option<Instant>,
+    attempts: u32,
+}
+
 /// Which screen the body shows. Tab cycles between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Screen {
@@ -374,6 +399,11 @@ pub(crate) struct App {
     /// Whether the modal keybinding-help overlay is up (`?` toggles; any key dismisses).
     pub(crate) show_help: bool,
     pub(crate) should_quit: bool,
+    /// How to reopen the backend once the handle is dead. `None` disables recovery (the mock).
+    reopen: Option<ReopenFn>,
+    /// `Some` while the handle is dead and we're retrying the reopen — the UI keeps running (and
+    /// stays keyboard-responsive) instead of freezing against a device that has gone away.
+    pub(crate) reconnect: Option<Reconnect>,
 }
 
 impl App {
@@ -421,6 +451,8 @@ impl App {
             status: String::new(),
             show_help: false,
             should_quit: false,
+            reopen: None,
+            reconnect: None,
         };
         // Construction stays pure: only the in-memory seeded default mix — no disk I/O and no device
         // traffic. The connect-time side effects (load preset, push host-owned state, hydrate params)
@@ -430,6 +462,13 @@ impl App {
         app
     }
 
+    /// Install the backend-reopen hook, enabling transparent recovery when the device handle dies
+    /// (see [`ReopenFn`]). Without it a transport error is only reported, never recovered from.
+    pub(crate) fn with_reopen(mut self, reopen: ReopenFn) -> Self {
+        self.reopen = Some(reopen);
+        self
+    }
+
     /// Run the connect-time sequence against the (now-open) transport: adopt the saved preset, then
     /// assert the host-owned state onto the device and pull the device-authoritative parameters.
     /// Kept out of `new` so construction has no side effects (no disk read, no DSP writes) and unit
@@ -437,12 +476,20 @@ impl App {
     pub(crate) fn connect(&mut self) {
         // Adopt the saved mix + output/link settings over the seeded default, if a preset exists.
         self.load_mix();
-        // The mix is host-authoritative: assert whatever we ended up with (loaded preset or the
-        // seeded default) onto the device, so what's shown matches what's playing.
+        self.resync();
+    }
+
+    /// Assert every host-owned setting onto the device and re-pull the device-authoritative
+    /// parameters. Split out of [`Self::connect`] because a **reconnect** must restore the state
+    /// currently on screen, not `load_mix`'s saved preset — re-reading the preset mid-session would
+    /// throw away every edit made since the last `s`.
+    fn resync(&mut self) {
+        // The mix is host-authoritative: assert whatever we ended up with (loaded preset, seeded
+        // default, or live edits) onto the device, so what's shown matches what's playing.
         self.push_full_mix();
         // Output selections (HP gain modes, line operating level) are host-owned coefficients too —
-        // the device never reports them — so assert the loaded/default values on connect, the same
-        // way the mix is pushed.
+        // the device never reports them — so assert the current values, the same way the mix is
+        // pushed.
         self.push_output_settings();
         // Same for the analogue stereo-link flags (host-owned coefficient).
         self.push_links();
@@ -611,7 +658,10 @@ impl App {
                 self.write_mix_cell(s, d);
             }
         }
-        self.set_hw_mute(false);
+        // Leave the guard where the *user's* mute flag says it should be, not unconditionally off:
+        // on a fresh connect that's false (unchanged behaviour), but on a reconnect-driven resync
+        // dropping the guard blind would silently un-mute outputs the user had muted.
+        self.set_hw_mute(self.muted);
     }
 
     /// Disable `OUTPUT_BUSES_FOLLOW_1_2` for every non-Main destination bus, so its crosspoint
@@ -645,12 +695,15 @@ impl App {
 
     /// Pump the transport and fold device→host frames into UI state.
     pub(crate) fn pump(&mut self) {
+        // A dead handle has nothing to poll — service the reopen clock instead.
+        if self.reconnect.is_some() {
+            self.try_reconnect();
+            return;
+        }
         let frames = match self.transport.poll() {
             Ok(f) => f,
             Err(e) => {
-                // Surface the error in the bottom status line rather than tearing down the UI (and
-                // without clobbering the backend tag in the title).
-                self.status = format!("transport error: {e}");
+                self.on_transport_lost(&e);
                 return;
             }
         };
@@ -680,6 +733,77 @@ impl App {
             self.fps = self.fps_counter as f64 / self.last_fps_calc.elapsed().as_secs_f64();
             self.fps_counter = 0;
             self.last_fps_calc = Instant::now();
+        }
+    }
+
+    /// Handle a failed poll. `Ssl12::read_frames` already absorbs the benign cases internally (a
+    /// read timeout is `Cancelled`, a stalled endpoint is cleared and retried), so anything that
+    /// escapes to here means the handle itself is unusable — overwhelmingly the device having
+    /// re-enumerated. That happens on any suspend/resume: keepalives stop while the machine sleeps,
+    /// the device's ~5 s watchdog re-enumerates it, and the endpoint handles we hold still point at
+    /// the instance that went away. Reopening is the only recovery, so hand off to the retry loop
+    /// rather than leaving the UI live but permanently deaf.
+    fn on_transport_lost(&mut self, err: &str) {
+        // No reopen hook (the mock) — nothing to recover, so just report it as before.
+        if self.reopen.is_none() {
+            self.status = format!("transport error: {err}");
+            return;
+        }
+        self.status = format!("device lost ({err}) — reconnecting…");
+        self.reconnect = Some(Reconnect {
+            since: Instant::now(),
+            last_try: None,
+            attempts: 0,
+        });
+        // The meter stream has stopped. Park the display at silence instead of leaving the last
+        // frame frozen on screen, which would read as a live-but-quiet device.
+        self.levels = [Sample {
+            level: 0,
+            clip: false,
+        }; NUM_METERS];
+        self.peaks = [meters::PeakHold::default(); NUM_METERS];
+        self.last_meter_at = None;
+        self.fps = 0.0;
+        self.fps_counter = 0;
+        // A re-enumerated device comes back with talkback closed, so drop the latch: the `●TALK`
+        // badge must never claim an open mic that isn't. Deliberately *not* re-asserted on reconnect
+        // — silently reopening a mic behind the user's back is the wrong default.
+        self.talking = false;
+    }
+
+    /// Retry the reopen hook on a throttle while the handle is dead. The first attempt after a loss
+    /// is immediate (`last_try` is `None`), so a momentary blip recovers on the next tick; after that
+    /// attempts are spaced by [`RECONNECT_INTERVAL`]. On success the fresh device gets the full
+    /// host-owned resync and normal polling resumes.
+    fn try_reconnect(&mut self) {
+        let (attempts, waited) = {
+            let Some(rc) = self.reconnect.as_mut() else {
+                return;
+            };
+            if rc
+                .last_try
+                .is_some_and(|t| t.elapsed() < RECONNECT_INTERVAL)
+            {
+                return; // too soon — try again on a later tick
+            }
+            rc.last_try = Some(Instant::now());
+            rc.attempts += 1;
+            (rc.attempts, rc.since.elapsed().as_secs())
+        };
+        let Some(reopen) = self.reopen.as_mut() else {
+            return;
+        };
+        match reopen() {
+            Ok(t) => {
+                self.backend_label = t.label().to_string();
+                self.transport = t;
+                self.reconnect = None;
+                self.status = format!("reconnected after {waited}s — device state restored");
+                // Restore what's on screen (not the saved preset — see `resync`). The device came
+                // back at its power-on defaults, so every host-owned coefficient has to be re-sent.
+                self.resync();
+            }
+            Err(e) => self.status = format!("reconnecting… (attempt {attempts}: {e})"),
         }
     }
 
@@ -1259,6 +1383,189 @@ mod tests {
         dashboard_fits, draw, meter_bar, meter_scale, DASHBOARD_MIN_HEIGHT, DASHBOARD_MIN_WIDTH,
     };
     use ssl12_ctl::transport::MockTransport;
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A `MockTransport` that can be told to start failing its polls, standing in for the live
+    /// device vanishing out from under an open handle (the suspend/resume re-enumeration). It
+    /// labels itself `USB` so the app treats it as the live backend, not the mock.
+    struct FlakyTransport {
+        inner: MockTransport,
+        dead: Rc<Cell<bool>>,
+    }
+
+    impl Transport for FlakyTransport {
+        fn poll(&mut self) -> Result<Vec<ssl12_ctl::protocol::ParsedFrame>, String> {
+            if self.dead.get() {
+                // What `read_frames` surfaces once the handle's device is gone.
+                return Err("usb transfer error: device disconnected".into());
+            }
+            self.inner.poll()
+        }
+        fn send_dsp(&mut self, dsp_msg: &[u8]) -> Result<(), String> {
+            if self.dead.get() {
+                return Err("usb transfer error: device disconnected".into());
+            }
+            self.inner.send_dsp(dsp_msg)
+        }
+        fn label(&self) -> &'static str {
+            "USB"
+        }
+    }
+
+    /// Build an app on a killable transport, plus the handles the tests steer it with:
+    /// `dead` kills the current handle, `opens` counts reopen attempts, `reopen_ok` decides
+    /// whether those attempts succeed.
+    #[allow(clippy::type_complexity)]
+    fn flaky_app() -> (App, Rc<Cell<bool>>, Rc<Cell<u32>>, Rc<Cell<bool>>) {
+        let dead = Rc::new(Cell::new(false));
+        let opens = Rc::new(Cell::new(0u32));
+        let reopen_ok = Rc::new(Cell::new(true));
+        let transport = Box::new(FlakyTransport {
+            inner: MockTransport::new(),
+            dead: Rc::clone(&dead),
+        });
+        let (o, ok, d) = (Rc::clone(&opens), Rc::clone(&reopen_ok), Rc::clone(&dead));
+        let app = App::new(transport).with_reopen(Box::new(move || {
+            o.set(o.get() + 1);
+            if !ok.get() {
+                return Err("SSL 12 not found (VID 0x31E9)".into());
+            }
+            // A successful reopen hands back a live handle — and revives this one, mirroring the
+            // device re-enumerating back into existence.
+            d.set(false);
+            Ok(Box::new(FlakyTransport {
+                inner: MockTransport::new(),
+                dead: Rc::clone(&d),
+            }) as Box<dyn Transport>)
+        }));
+        (app, dead, opens, reopen_ok)
+    }
+
+    /// A dead handle puts the app into reconnecting state rather than silently going deaf: meters
+    /// park at silence, the talkback latch drops, and the next tick reopens and resyncs.
+    #[test]
+    fn transport_loss_reconnects_and_resyncs() {
+        let (mut app, dead, opens, _ok) = flaky_app();
+        app.pump(); // healthy: connect dump lands
+        assert!(app.reconnect.is_none(), "starts connected");
+
+        // Something on screen that a resync must re-assert, and a talk latch that it must not.
+        app.set_mix_cell(0, 0, -6.0);
+        app.talking = true;
+        app.muted = true;
+
+        dead.set(true);
+        app.levels[0] = Sample {
+            level: 0x4000,
+            clip: true,
+        };
+        app.pump(); // notices the loss
+        assert!(app.reconnect.is_some(), "entered reconnecting state");
+        assert_eq!(opens.get(), 0, "loss tick itself doesn't reopen");
+        assert_eq!(app.levels[0].level, 0, "stale meter parked at silence");
+        assert!(!app.levels[0].clip, "stale clip latch cleared");
+        assert_eq!(app.fps, 0.0, "fps zeroed while disconnected");
+        assert!(!app.talking, "talkback latch dropped — no phantom open mic");
+
+        app.pump(); // first retry is immediate
+        assert_eq!(opens.get(), 1, "reopened on the next tick");
+        assert!(app.reconnect.is_none(), "back to connected");
+        assert_eq!(app.backend_label, "USB");
+        assert!(
+            app.status.starts_with("reconnected"),
+            "status reports recovery, got {:?}",
+            app.status
+        );
+        // The resync re-pushed host-owned state: the edit survived, and the user's mute is still
+        // asserted (not dropped by `push_full_mix`'s reconfigure guard).
+        assert_eq!(app.matrix.db(0, 0), -6.0, "mix edit survived the reconnect");
+        assert!(app.muted, "user mute preserved across reconnect");
+
+        app.pump(); // and the fresh handle streams again
+        assert!(app.frames_seen > 0, "meters flowing after reconnect");
+    }
+
+    /// While the device stays away, retries are throttled instead of spun, and the UI keeps
+    /// reporting progress.
+    #[test]
+    fn failed_reopen_is_throttled_and_retried() {
+        let (mut app, dead, opens, reopen_ok) = flaky_app();
+        app.pump();
+        reopen_ok.set(false);
+        dead.set(true);
+
+        app.pump(); // notices the loss
+        app.pump(); // immediate first attempt — and it fails
+        assert_eq!(opens.get(), 1);
+        assert!(app.reconnect.is_some(), "still disconnected");
+        assert!(
+            app.status.contains("attempt 1"),
+            "status shows the attempt count, got {:?}",
+            app.status
+        );
+
+        // A burst of UI ticks must not turn into a burst of enumerations.
+        for _ in 0..50 {
+            app.pump();
+        }
+        assert_eq!(opens.get(), 1, "retries throttled to one per interval");
+
+        // Once the device is back, the next due retry recovers.
+        reopen_ok.set(true);
+        app.reconnect.as_mut().unwrap().last_try = None; // pretend RECONNECT_INTERVAL elapsed
+        app.pump();
+        assert_eq!(opens.get(), 2);
+        assert!(
+            app.reconnect.is_none(),
+            "recovered once the device returned"
+        );
+    }
+
+    /// A disconnect is unmissable on screen: the quiet `USB · ready` tag gives way to a badge, and
+    /// the reason lands in the status tail. Both go away once the device is back.
+    #[test]
+    fn reconnecting_state_is_visible_in_the_title_bar() {
+        let (mut app, dead, _opens, reopen_ok) = flaky_app();
+        app.pump();
+        assert!(
+            render_to_string(&app, 170, 54).contains("USB"),
+            "healthy run shows the live backend tag"
+        );
+
+        reopen_ok.set(false);
+        dead.set(true);
+        app.pump();
+        let screen = render_to_string(&app, 170, 54);
+        assert!(screen.contains("RECONNECTING"), "badge shown while dead");
+        assert!(screen.contains("device lost"), "status explains why");
+
+        reopen_ok.set(true);
+        app.pump();
+        assert!(
+            !render_to_string(&app, 170, 54).contains("RECONNECTING"),
+            "badge clears once reconnected"
+        );
+    }
+
+    /// The mock has no reopen hook, so a transport error is reported and nothing else — the old
+    /// behaviour, unchanged. (Belt-and-braces: the mock never actually errors.)
+    #[test]
+    fn no_reopen_hook_just_reports_the_error() {
+        let dead = Rc::new(Cell::new(true));
+        let mut app = App::new(Box::new(FlakyTransport {
+            inner: MockTransport::new(),
+            dead,
+        }));
+        app.pump();
+        assert!(app.reconnect.is_none(), "no recovery without a reopen hook");
+        assert!(
+            app.status.starts_with("transport error:"),
+            "got {:?}",
+            app.status
+        );
+    }
 
     /// The Inputs grid hydrates from the device's connect-time parameter dump (via the mock).
     /// Exercises poll → pump → apply_value → in_state end-to-end with no terminal.

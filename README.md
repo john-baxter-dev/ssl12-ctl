@@ -107,6 +107,12 @@ Common keys: `m` mute outputs · `q` quit. The Inputs grid reflects device-autho
 state; the Mixer grid edits a host-side `MixMatrix` and writes `MIXER_CROSSPOINT_TABLE` cells (the
 mix is host-owned — see `docs/PROTOCOL.md` §8). Against the mock, both echo straight back.
 
+**Suspend/resume.** Sleeping the machine re-enumerates the device (keepalives stop, its ~5 s
+watchdog fires), which kills the open USB handle. The TUI notices, shows a `●RECONNECTING` badge,
+and reopens the device once it's back — then re-asserts the host-owned state (mix, output
+selections, links) and re-hydrates the device params, so you keep whatever was on screen including
+unsaved edits. Talkback is deliberately *not* re-armed across a reconnect.
+
 **Mix presets.** The mix is host-authoritative, so the TUI persists it: `s` (on the Mixer screen)
 saves to a TOML preset at `<config dir>/ssl12/mix.toml` (e.g. `~/.config/ssl12/mix.toml`), and it's
 loaded + pushed to the device on launch. The file is hand-editable — `source → { bus = dB }`, omit a

@@ -92,6 +92,11 @@ pub(crate) fn draw(frame: &mut Frame, app: &App) {
     if app.backend_label == "MOCK" {
         spans.push(badge("MOCK", Color::Yellow));
         spans.push(Span::raw(format!("  {:.0} fps", app.fps)));
+    } else if app.reconnect.is_some() {
+        // Handle is dead and we're retrying: a badge, not a quiet tag — every control on screen is
+        // inert until it comes back, so this must be as unmissable as MUTED. The status tail on the
+        // bottom-right carries the attempt count and the reason.
+        spans.push(badge("●RECONNECTING", Color::Magenta));
     } else {
         spans.push(Span::raw(format!(
             "  {} · {ready} · {:.0} fps",

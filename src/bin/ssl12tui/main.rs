@@ -11,6 +11,9 @@
 //! Show the transport's bring-up diagnostics (FTDI-open report, keepalive warnings):
 //!   cargo run --bin ssl12tui -- --verbose
 //!
+//! A live device that goes away (suspend/resume re-enumerates it) is reopened automatically —
+//! the title bar shows `●RECONNECTING` until it's back, then host-owned state is re-asserted.
+//!
 //! Tab cycles screens. Meters: display only (c clears peak/clip holds). Inputs: ↑/↓/←/→ select,
 //! Space toggle, p stereo-link the selected analogue pair (1-2 / 3-4). Mixer: ↑/↓/←/→ select cell,
 //! +/- gain (or scroll wheel), 0 unity, [ ] pan, \ center, x/Backspace off, s save. Global: m mute
@@ -29,7 +32,7 @@ use ssl12_ctl::transport::{MockTransport, Transport};
 mod app;
 mod view;
 
-use app::App;
+use app::{App, ReopenFn};
 use view::draw;
 
 fn main() -> std::io::Result<()> {
@@ -65,7 +68,7 @@ Unofficial; not affiliated with or endorsed by Solid State Logic. No warranty (s
     if std::env::args().any(|a| a == "--verbose") {
         ssl12_ctl::device::set_verbose(true);
     }
-    let transport = open_transport(force_mock);
+    let (transport, reopen) = open_transport(force_mock);
 
     let mut terminal = ratatui::init();
     // Capture the mouse so the scroll wheel reaches us as `Event::Mouse` (otherwise the terminal
@@ -73,6 +76,9 @@ Unofficial; not affiliated with or endorsed by Solid State Logic. No warranty (s
     // just won't send the events.
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
     let mut app = App::new(transport);
+    if let Some(reopen) = reopen {
+        app = app.with_reopen(reopen);
+    }
     // Now that the transport is open, run the connect-time sequence (load preset, push host-owned
     // state, hydrate device params). Kept out of `App::new` so construction has no side effects.
     app.connect();
@@ -83,12 +89,24 @@ Unofficial; not affiliated with or endorsed by Solid State Logic. No warranty (s
 }
 
 /// Pick a backend: live device if available and not forced to mock, else the mock.
-fn open_transport(force_mock: bool) -> Box<dyn Transport> {
+///
+/// Returns the open transport plus, for the live device, a hook that reopens it from scratch. The
+/// app uses that to recover when the handle dies — chiefly after a suspend/resume, where the device
+/// re-enumerates and the endpoint handles we hold go stale (see `App::on_transport_lost`). The mock
+/// gets no hook: it never fails, and there's nothing to reopen.
+fn open_transport(force_mock: bool) -> (Box<dyn Transport>, Option<ReopenFn>) {
     if !force_mock {
         #[cfg(feature = "usb")]
         {
             match ssl12_ctl::device::Ssl12::open() {
-                Ok(dev) => return Box::new(dev),
+                Ok(dev) => {
+                    let reopen: ReopenFn = Box::new(|| {
+                        ssl12_ctl::device::Ssl12::open()
+                            .map(|d| Box::new(d) as Box<dyn Transport>)
+                            .map_err(|e| e.to_string())
+                    });
+                    return (Box::new(dev), Some(reopen));
+                }
                 // The status bar already shows the MOCK backend; only explain the fallback reason
                 // when asked, so a default run leaves the pre-TUI terminal clean.
                 Err(e) if std::env::args().any(|a| a == "--verbose") => {
@@ -98,7 +116,7 @@ fn open_transport(force_mock: bool) -> Box<dyn Transport> {
             }
         }
     }
-    Box::new(MockTransport::new())
+    (Box::new(MockTransport::new()), None)
 }
 
 fn run(terminal: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
