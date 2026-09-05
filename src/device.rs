@@ -195,6 +195,50 @@ impl Ssl12 {
         Ok(dev)
     }
 
+    /// Like [`Self::open`], but issue a **USB port reset** first — the programmatic equivalent of
+    /// replugging the cable.
+    ///
+    /// This is the recovery path for a device that enumerates and answers writes but won't restart
+    /// its free-running meter push, which is how a suspend/resume can leave it: the kernel re-binds
+    /// the old handle (USB persist), the bridge is left in a state where a fresh port-open doesn't
+    /// take, and `open` alone then reports success against a device that never streams again. Held
+    /// back as an escalation rather than done routinely — a reset drops the device off the bus for a
+    /// moment, so it's the second thing to try, not the first.
+    ///
+    /// The control interface is its own USB device (PID `0x0024`), separate from the audio function
+    /// (`0x0005`), so this doesn't disturb playback or recording.
+    pub fn open_reset() -> Result<Self> {
+        Self::reset_port()?;
+        Self::open()
+    }
+
+    /// Find the control device and reset its port. Deliberately opens a throwaway handle: the reset
+    /// invalidates it, so there's nothing worth keeping.
+    fn reset_port() -> Result<()> {
+        for info in nusb::list_devices().wait()? {
+            if info.vendor_id() != SSL_VID {
+                continue;
+            }
+            let Ok(device) = info.open().wait() else {
+                continue;
+            };
+            // Only reset a device that looks like the control interface — the audio function shares
+            // the VID, and yanking it off the bus mid-stream would interrupt playback.
+            let has_vendor_iface = device.active_configuration().is_ok_and(|c| {
+                c.interfaces()
+                    .any(|i| i.alt_settings().any(|a| a.class() == 0xFF))
+            });
+            if !has_vendor_iface {
+                continue;
+            }
+            let r = device.reset().wait();
+            diag!("port reset: {}", if r.is_ok() { "ok" } else { "failed" });
+            r?;
+            return Ok(());
+        }
+        Err(Error::DeviceNotFound)
+    }
+
     /// Open and claim the vendor interface but **skip** the version handshake (`ready`
     /// stays false). Diagnostic escape hatch: if the handshake doesn't complete, this still
     /// lets you drain the IN endpoint (`listen`/`meters`) since metering is pushed regardless

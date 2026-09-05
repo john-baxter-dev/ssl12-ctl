@@ -97,6 +97,11 @@ pub(crate) fn draw(frame: &mut Frame, app: &App) {
         // inert until it comes back, so this must be as unmissable as MUTED. The status tail on the
         // bottom-right carries the attempt count and the reason.
         spans.push(badge("●RECONNECTING", Color::Magenta));
+    } else if app.last_meter_at.is_none() {
+        // Handle is open and the device answers, but its free-running meter push hasn't started yet
+        // — a cold open waits seconds for it (see `app::STREAM_START_TIMEOUT`). Say so, rather than
+        // showing "ready · 0 fps" over flat meters and letting it read as a hung device.
+        spans.push(badge("●STARTING", Color::Cyan));
     } else {
         spans.push(Span::raw(format!(
             "  {} · {ready} · {:.0} fps",

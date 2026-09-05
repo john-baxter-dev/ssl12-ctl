@@ -304,15 +304,83 @@ const PAN_STEP: f64 = 0.1;
 /// brief blip recovers without waiting out this interval.
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long an **already-running meter stream** may stop before the link counts as dead, even though
+/// nothing has errored. Once the SSL 12 is streaming it does so continuously (~30 fps), so seconds of
+/// nothing is never normal traffic. Getting it started is the slow part and has its own, much longer
+/// budget — see [`STREAM_START_TIMEOUT`].
+///
+/// Keying on the meter stream specifically — rather than on device→host traffic in general — is
+/// deliberate. A device that still answers requests but has stopped streaming is just as unusable
+/// (see [`App::escalate_reset`]), and the reply burst that a resync provokes would otherwise keep
+/// feeding the timer and hide exactly that state.
+///
+/// This watchdog — not the transfer error — is what catches a suspend/resume on Linux. USB persist
+/// is on by default (`/sys/bus/usb/devices/*/power/persist`), so on resume usbcore reset-resumes the
+/// device and re-binds our *existing* handle instead of invalidating it. The reads then return clean
+/// timeouts forever: no error is ever raised, and the device — reset behind the handle, and never
+/// re-sent the FTDI open + tile-init — never speaks again. Powering the device off is the easy case
+/// the error path already handled: the descriptors go away, the handle is invalidated, `poll` errors.
+///
+/// Safe to keep short: `Instant` is `CLOCK_MONOTONIC`, which does *not* advance while suspended, so
+/// the clock resumes where it stopped and this counts three seconds of **wakeful** silence, not
+/// three seconds of sleep.
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long to wait for the **first** meter frame on a freshly opened handle, before the link counts
+/// as dead. Much longer than [`SILENCE_TIMEOUT`] because starting the stream and keeping it running
+/// are not the same measurement.
+///
+/// A device that has been idle long enough to re-enumerate answers the handshake immediately (the
+/// version exchange completes in ~15 ms) but does not begin its free-running meter push for another
+/// **2.5-6 s**. Measured on firmware `sw_version` 33105 across repeated cold opens: 2.60, 2.60, 2.91,
+/// 2.91, 5.93 s, with one open that never streamed at all. Re-sending the tile-init handshake does
+/// not hurry it along, and the delay is unrelated to the connect-time write burst (a cold open that
+/// sends nothing waits just as long).
+///
+/// Timing the first frame with `SILENCE_TIMEOUT` therefore declared the device lost before it had
+/// ever spoken: the reopen restarted the same wait, `escalate_reset` read the second failure as
+/// "a plain reopen didn't work" and reset the USB port, which re-enumerated the device and made it
+/// cold again — the reconnect flapping seen at launch. This budget covers the observed spread with
+/// room to spare; a device that really never streams still gets recovered, just a few seconds later.
+const STREAM_START_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How to obtain a fresh backend after the current handle dies. `main` supplies one for the live
 /// USB device; the mock has none (it never fails, and there'd be nothing to reopen).
+///
+/// The `bool` asks for a **USB port reset** before the open — see [`App::escalate_reset`] for when
+/// and why. A plain reopen is tried first; the reset is the bigger hammer, held back for the case
+/// where the gentle version demonstrably didn't work.
 ///
 /// Note this runs **synchronously on the UI tick**: a successful reopen costs one FTDI open plus the
 /// version handshake, which is the same hitch the app already takes at startup. A device that
 /// enumerates but won't answer the handshake can stall a tick for as long as `Ssl12::handshake`'s
 /// read budget — acceptable for now, since the common resume cases are "not enumerated yet" (fails
 /// immediately) or "back and talking" (fast).
-pub(crate) type ReopenFn = Box<dyn FnMut() -> Result<Box<dyn Transport>, String>>;
+pub(crate) type ReopenFn = Box<dyn FnMut(bool) -> Result<Box<dyn Transport>, String>>;
+
+/// Stand-in backend held while the real handle is dead.
+///
+/// It exists so [`App::on_transport_lost`] can drop the dead handle **immediately**, rather than at
+/// the end of the reopen that replaces it. That ordering is load-bearing: the live handle owns a
+/// claimed USB interface, and after a persist-resume the kernel still considers that claim valid, so
+/// reopening while we hold it fails with `EBUSY` — every time, forever. (`nusb` releases the claim on
+/// drop.) A placeholder rather than making `App::transport` an `Option` every call site must unwrap.
+struct DeadTransport;
+
+impl Transport for DeadTransport {
+    fn poll(&mut self) -> Result<Vec<protocol::ParsedFrame>, String> {
+        Err("device is disconnected".into())
+    }
+    fn send_dsp(&mut self, _dsp_msg: &[u8]) -> Result<(), String> {
+        Err("device is disconnected".into())
+    }
+    fn is_ready(&self) -> bool {
+        false
+    }
+    fn label(&self) -> &'static str {
+        "USB"
+    }
+}
 
 /// Live state of a reconnect-in-progress: the handle is dead and we're retrying [`ReopenFn`].
 pub(crate) struct Reconnect {
@@ -321,6 +389,8 @@ pub(crate) struct Reconnect {
     /// When the last reopen was attempted (`None` = none yet, so try immediately).
     last_try: Option<Instant>,
     attempts: u32,
+    /// Ask for a USB port reset on the next attempt (see [`App::escalate_reset`]).
+    reset: bool,
 }
 
 /// Which screen the body shows. Tab cycles between them.
@@ -342,6 +412,12 @@ pub(crate) struct App {
     pub(crate) peaks: [meters::PeakHold; NUM_METERS],
     /// When the last meter frame was folded in, for the peak-hold decay `dt`.
     pub(crate) last_meter_at: Option<Instant>,
+    /// Last evidence the meter stream is alive, for the watchdog ([`SILENCE_TIMEOUT`]). Tracks the
+    /// same frames as `last_meter_at` but is a separate clock because the two need different
+    /// starting points: `last_meter_at` must stay `None` across a reconnect so the first meter frame
+    /// gets a zero decay `dt` rather than a huge one, while this is *armed* at the end of a resync so
+    /// the watchdog has a baseline before any meter has arrived.
+    last_stream_at: Option<Instant>,
     /// Per-input bool control state, `[input][control]` indexed by `INPUT_CONTROLS`.
     pub(crate) in_state: [[bool; NUM_INPUT_CONTROLS]; NUM_INPUTS],
     /// Selected input cell: (input row, control column).
@@ -404,6 +480,10 @@ pub(crate) struct App {
     /// `Some` while the handle is dead and we're retrying the reopen — the UI keeps running (and
     /// stays keyboard-responsive) instead of freezing against a device that has gone away.
     pub(crate) reconnect: Option<Reconnect>,
+    /// A reopen has succeeded since the last loss. Only meaningful together with `last_meter_at`:
+    /// the pair distinguishes "recovered and streaming" from "recovered but the device never spoke
+    /// again", which is what [`App::escalate_reset`] acts on.
+    recovered: bool,
 }
 
 impl App {
@@ -419,6 +499,7 @@ impl App {
             }; NUM_METERS],
             peaks: [meters::PeakHold::default(); NUM_METERS],
             last_meter_at: None,
+            last_stream_at: None,
             in_state: [[false; NUM_INPUT_CONTROLS]; NUM_INPUTS],
             in_sel: (0, 0),
             link: [false; 2],
@@ -453,6 +534,7 @@ impl App {
             should_quit: false,
             reopen: None,
             reconnect: None,
+            recovered: false,
         };
         // Construction stays pure: only the in-memory seeded default mix — no disk I/O and no device
         // traffic. The connect-time side effects (load preset, push host-owned state, hydrate params)
@@ -496,6 +578,9 @@ impl App {
         // Parameters are device-authoritative: pull their current values so the Inputs/Outputs
         // screens hydrate from real hardware state.
         self.request_param_hydration();
+        // Arm the silence watchdog from *here*, not from the start of the resync: pushing the full
+        // mix is hundreds of writes, and that time shouldn't count against the device's first reply.
+        self.last_stream_at = Some(Instant::now());
     }
 
     /// Assert the host-owned output selections onto the device on connect. These are DSP
@@ -719,6 +804,7 @@ impl App {
                     .last_meter_at
                     .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
                 self.last_meter_at = Some(now);
+                self.last_stream_at = Some(now);
                 for (idx, _label, s) in upd.labelled() {
                     if (idx as usize) < NUM_METERS {
                         self.levels[idx as usize] = s;
@@ -734,26 +820,59 @@ impl App {
             self.fps_counter = 0;
             self.last_fps_calc = Instant::now();
         }
+        // Watchdog. Note this keys on the **meter stream**, not on frames in general: a device that
+        // answers requests but never resumes streaming is still a dead device from here, and the
+        // reply burst a resync provokes would otherwise keep feeding the timer and mask it.
+        //
+        // Two budgets, because a stream that has not started yet is a different measurement from one
+        // that stopped: until the first meter arrives on this handle we're waiting out the device's
+        // cold-start delay ([`STREAM_START_TIMEOUT`]); once it has, seconds of nothing really is a
+        // dead link ([`SILENCE_TIMEOUT`]).
+        let budget = if self.last_meter_at.is_some() {
+            SILENCE_TIMEOUT
+        } else {
+            STREAM_START_TIMEOUT
+        };
+        if self.reopen.is_some() && self.last_stream_at.is_some_and(|t| t.elapsed() >= budget) {
+            let secs = budget.as_secs();
+            let what = if self.last_meter_at.is_some() {
+                "no meters for"
+            } else {
+                "meter stream never started in"
+            };
+            self.on_transport_lost(&format!("{what} {secs}s"));
+        }
     }
 
-    /// Handle a failed poll. `Ssl12::read_frames` already absorbs the benign cases internally (a
-    /// read timeout is `Cancelled`, a stalled endpoint is cleared and retried), so anything that
-    /// escapes to here means the handle itself is unusable — overwhelmingly the device having
-    /// re-enumerated. That happens on any suspend/resume: keepalives stop while the machine sleeps,
-    /// the device's ~5 s watchdog re-enumerates it, and the endpoint handles we hold still point at
-    /// the instance that went away. Reopening is the only recovery, so hand off to the retry loop
-    /// rather than leaving the UI live but permanently deaf.
+    /// The handle is unusable — reopening is the only recovery, so hand off to the retry loop rather
+    /// than leaving the UI live but permanently deaf. Two things get us here, and they look nothing
+    /// alike from inside `poll`:
+    ///
+    /// * **A transfer error.** `Ssl12::read_frames` absorbs the benign cases internally (a read
+    ///   timeout is `Cancelled`, a stalled endpoint is cleared and retried), so anything that escapes
+    ///   means the handle's device is gone — powering the unit off, or unplugging it.
+    /// * **Silence.** After a suspend/resume the handle often stays *valid* and simply stops carrying
+    ///   a device, so no error ever arrives; [`SILENCE_TIMEOUT`] is what notices. Either way the cause
+    ///   is the same: keepalives stop while the machine sleeps, the device's ~5 s watchdog fires, and
+    ///   it re-enumerates out from under us.
     fn on_transport_lost(&mut self, err: &str) {
         // No reopen hook (the mock) — nothing to recover, so just report it as before.
         if self.reopen.is_none() {
             self.status = format!("transport error: {err}");
             return;
         }
+        // If the *last* recovery already handed us a fresh handle and the stream still never came
+        // back, a plain reopen has been shown not to work here — escalate (see `escalate_reset`).
+        let reset = self.escalate_reset();
         self.status = format!("device lost ({err}) — reconnecting…");
+        // Drop the dead handle *now*, before the first reopen — it still owns the claimed USB
+        // interface, and a reopen that has to fight our own claim never succeeds (see `DeadTransport`).
+        self.transport = Box::new(DeadTransport);
         self.reconnect = Some(Reconnect {
             since: Instant::now(),
             last_try: None,
             attempts: 0,
+            reset,
         });
         // The meter stream has stopped. Park the display at silence instead of leaving the last
         // frame frozen on screen, which would read as a live-but-quiet device.
@@ -763,6 +882,7 @@ impl App {
         }; NUM_METERS];
         self.peaks = [meters::PeakHold::default(); NUM_METERS];
         self.last_meter_at = None;
+        self.last_stream_at = None;
         self.fps = 0.0;
         self.fps_counter = 0;
         // A re-enumerated device comes back with talkback closed, so drop the latch: the `●TALK`
@@ -771,12 +891,32 @@ impl App {
         self.talking = false;
     }
 
+    /// Decide whether the next recovery should ask for a USB port reset, and remember that we did.
+    ///
+    /// A plain reopen re-runs the whole bring-up (FTDI port-open control transfers, tile-init,
+    /// version handshake), and against a cold-started device that's enough to start the meter push.
+    /// After a resume it sometimes isn't: the device answers requests and accepts writes — so
+    /// toggling 48V or a cut visibly works — while the free-running meter stream never restarts.
+    /// `docs/PROTOCOL.md` §10 records that same signature ("control works but meters don't") as an
+    /// FTDI-layer failure, which is consistent with the bridge not honouring a port-open on a handle
+    /// the kernel silently re-bound underneath us.
+    ///
+    /// So: try gentle first, and if the very next thing that happens is *another* loss with no meters
+    /// in between, stop repeating the move that didn't work and reset the port — the programmatic
+    /// equivalent of replugging the cable, and the thing that reliably fixes it by hand. Any recovery
+    /// that does restore the stream clears the escalation, so a one-off blip never triggers a reset.
+    fn escalate_reset(&mut self) -> bool {
+        let recovered_but_never_streamed = self.recovered && self.last_meter_at.is_none();
+        self.recovered = false;
+        recovered_but_never_streamed
+    }
+
     /// Retry the reopen hook on a throttle while the handle is dead. The first attempt after a loss
     /// is immediate (`last_try` is `None`), so a momentary blip recovers on the next tick; after that
     /// attempts are spaced by [`RECONNECT_INTERVAL`]. On success the fresh device gets the full
     /// host-owned resync and normal polling resumes.
     fn try_reconnect(&mut self) {
-        let (attempts, waited) = {
+        let (attempts, waited, reset) = {
             let Some(rc) = self.reconnect.as_mut() else {
                 return;
             };
@@ -788,17 +928,21 @@ impl App {
             }
             rc.last_try = Some(Instant::now());
             rc.attempts += 1;
-            (rc.attempts, rc.since.elapsed().as_secs())
+            (rc.attempts, rc.since.elapsed().as_secs(), rc.reset)
         };
         let Some(reopen) = self.reopen.as_mut() else {
             return;
         };
-        match reopen() {
+        match reopen(reset) {
             Ok(t) => {
                 self.backend_label = t.label().to_string();
                 self.transport = t;
                 self.reconnect = None;
-                self.status = format!("reconnected after {waited}s — device state restored");
+                // Provisional: the handle is open, but "reconnected" isn't proven until meters flow
+                // again. `escalate_reset` reads this back if the link drops before that happens.
+                self.recovered = true;
+                let how = if reset { " (after port reset)" } else { "" };
+                self.status = format!("reconnected after {waited}s{how} — device state restored");
                 // Restore what's on screen (not the saved preset — see `resync`). The device came
                 // back at its power-on defaults, so every host-owned coefficient has to be re-sent.
                 self.resync();
@@ -1387,67 +1531,147 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    /// A `MockTransport` that can be told to start failing its polls, standing in for the live
-    /// device vanishing out from under an open handle (the suspend/resume re-enumeration). It
-    /// labels itself `USB` so the app treats it as the live backend, not the mock.
+    /// How the stand-in device is behaving. The two failure modes are genuinely different from
+    /// inside `poll`, and only one of them was ever handled:
+    /// * `Dead` — transfers error. The device was powered off / unplugged; its descriptors are gone,
+    ///   so the kernel invalidates the handle.
+    /// * `Silent` — transfers succeed and return nothing, forever. This is the suspend/resume case
+    ///   under USB persist: the handle survives, the device behind it was reset and is waiting for an
+    ///   FTDI open + tile-init it will never be sent.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Live,
+        Silent,
+        Dead,
+    }
+
+    /// A `MockTransport` wearing the live device's clothes: it labels itself `USB` so the app treats
+    /// it as real hardware, and it can be told to die or go quiet mid-run.
+    ///
+    /// It also models the kernel's **exclusive interface claim** — `claims` is held for the handle's
+    /// whole life and released on drop — because the claim is half the bug: a reopen attempted while
+    /// the old handle still holds it fails with `EBUSY` no matter how healthy the device is.
     struct FlakyTransport {
         inner: MockTransport,
-        dead: Rc<Cell<bool>>,
+        mode: Rc<Cell<Mode>>,
+        claims: Rc<Cell<u32>>,
+    }
+
+    impl FlakyTransport {
+        fn open(mode: &Rc<Cell<Mode>>, claims: &Rc<Cell<u32>>) -> Self {
+            claims.set(claims.get() + 1);
+            FlakyTransport {
+                inner: MockTransport::new(),
+                mode: Rc::clone(mode),
+                claims: Rc::clone(claims),
+            }
+        }
+    }
+
+    impl Drop for FlakyTransport {
+        fn drop(&mut self) {
+            self.claims.set(self.claims.get() - 1);
+        }
     }
 
     impl Transport for FlakyTransport {
         fn poll(&mut self) -> Result<Vec<ssl12_ctl::protocol::ParsedFrame>, String> {
-            if self.dead.get() {
+            match self.mode.get() {
                 // What `read_frames` surfaces once the handle's device is gone.
-                return Err("usb transfer error: device disconnected".into());
+                Mode::Dead => Err("usb transfer error: device disconnected".into()),
+                // A clean read timeout: no data, no error — indistinguishable from an idle tick.
+                Mode::Silent => Ok(Vec::new()),
+                Mode::Live => self.inner.poll(),
             }
-            self.inner.poll()
         }
         fn send_dsp(&mut self, dsp_msg: &[u8]) -> Result<(), String> {
-            if self.dead.get() {
-                return Err("usb transfer error: device disconnected".into());
+            match self.mode.get() {
+                Mode::Dead => Err("usb transfer error: device disconnected".into()),
+                // Writes to a reset-but-attached device are accepted by the kernel and go nowhere.
+                Mode::Silent => Ok(()),
+                Mode::Live => self.inner.send_dsp(dsp_msg),
             }
-            self.inner.send_dsp(dsp_msg)
         }
         fn label(&self) -> &'static str {
             "USB"
         }
     }
 
-    /// Build an app on a killable transport, plus the handles the tests steer it with:
-    /// `dead` kills the current handle, `opens` counts reopen attempts, `reopen_ok` decides
-    /// whether those attempts succeed.
-    #[allow(clippy::type_complexity)]
-    fn flaky_app() -> (App, Rc<Cell<bool>>, Rc<Cell<u32>>, Rc<Cell<bool>>) {
-        let dead = Rc::new(Cell::new(false));
+    /// An app on a steerable stand-in device, plus the handles the tests drive it with.
+    struct Rig {
+        app: App,
+        /// How the *current* handle behaves — set it to kill or mute the device mid-run.
+        mode: Rc<Cell<Mode>>,
+        /// Reopen attempts made so far.
+        opens: Rc<Cell<u32>>,
+        /// Whether the device is enumerable at all; false makes every reopen fail.
+        present: Rc<Cell<bool>>,
+        /// Live handles holding the interface claim (see [`FlakyTransport`]).
+        claims: Rc<Cell<u32>>,
+        /// Port resets performed.
+        resets: Rc<Cell<u32>>,
+        /// Models the stubborn post-resume device: it opens and accepts writes, but only a port
+        /// reset gets it streaming again, so a plain reopen hands back a `Silent` handle.
+        needs_reset: Rc<Cell<bool>>,
+    }
+
+    fn rig() -> Rig {
+        let mode = Rc::new(Cell::new(Mode::Live));
         let opens = Rc::new(Cell::new(0u32));
-        let reopen_ok = Rc::new(Cell::new(true));
-        let transport = Box::new(FlakyTransport {
-            inner: MockTransport::new(),
-            dead: Rc::clone(&dead),
-        });
-        let (o, ok, d) = (Rc::clone(&opens), Rc::clone(&reopen_ok), Rc::clone(&dead));
-        let app = App::new(transport).with_reopen(Box::new(move || {
+        let present = Rc::new(Cell::new(true));
+        let claims = Rc::new(Cell::new(0u32));
+        let resets = Rc::new(Cell::new(0u32));
+        let needs_reset = Rc::new(Cell::new(false));
+        let transport = Box::new(FlakyTransport::open(&mode, &claims));
+        let (o, p, m, c, r, nr) = (
+            Rc::clone(&opens),
+            Rc::clone(&present),
+            Rc::clone(&mode),
+            Rc::clone(&claims),
+            Rc::clone(&resets),
+            Rc::clone(&needs_reset),
+        );
+        let app = App::new(transport).with_reopen(Box::new(move |reset| {
             o.set(o.get() + 1);
-            if !ok.get() {
+            if !p.get() {
                 return Err("SSL 12 not found (VID 0x31E9)".into());
             }
-            // A successful reopen hands back a live handle — and revives this one, mirroring the
-            // device re-enumerating back into existence.
-            d.set(false);
-            Ok(Box::new(FlakyTransport {
-                inner: MockTransport::new(),
-                dead: Rc::clone(&d),
-            }) as Box<dyn Transport>)
+            if c.get() > 0 {
+                // Exactly what the real backend returns if we reopen without letting go first.
+                return Err("failed to claim interface: device or resource busy".into());
+            }
+            if reset {
+                r.set(r.get() + 1);
+                nr.set(false); // a reset unsticks it
+            }
+            // A successful reopen hands back a live handle, mirroring the device re-enumerating
+            // back into existence — unless this device needs a reset first, in which case the
+            // handle is fine and the device simply never streams.
+            m.set(if nr.get() { Mode::Silent } else { Mode::Live });
+            Ok(Box::new(FlakyTransport::open(&m, &c)) as Box<dyn Transport>)
         }));
-        (app, dead, opens, reopen_ok)
+        Rig {
+            app,
+            mode,
+            opens,
+            present,
+            claims,
+            resets,
+            needs_reset,
+        }
     }
 
     /// A dead handle puts the app into reconnecting state rather than silently going deaf: meters
     /// park at silence, the talkback latch drops, and the next tick reopens and resyncs.
     #[test]
     fn transport_loss_reconnects_and_resyncs() {
-        let (mut app, dead, opens, _ok) = flaky_app();
+        let Rig {
+            mut app,
+            mode,
+            opens,
+            claims,
+            ..
+        } = rig();
         app.pump(); // healthy: connect dump lands
         assert!(app.reconnect.is_none(), "starts connected");
 
@@ -1456,7 +1680,7 @@ mod tests {
         app.talking = true;
         app.muted = true;
 
-        dead.set(true);
+        mode.set(Mode::Dead);
         app.levels[0] = Sample {
             level: 0x4000,
             clip: true,
@@ -1464,6 +1688,11 @@ mod tests {
         app.pump(); // notices the loss
         assert!(app.reconnect.is_some(), "entered reconnecting state");
         assert_eq!(opens.get(), 0, "loss tick itself doesn't reopen");
+        assert_eq!(
+            claims.get(),
+            0,
+            "dead handle dropped on the spot, so its interface claim can't block the reopen"
+        );
         assert_eq!(app.levels[0].level, 0, "stale meter parked at silence");
         assert!(!app.levels[0].clip, "stale clip latch cleared");
         assert_eq!(app.fps, 0.0, "fps zeroed while disconnected");
@@ -1473,6 +1702,7 @@ mod tests {
         assert_eq!(opens.get(), 1, "reopened on the next tick");
         assert!(app.reconnect.is_none(), "back to connected");
         assert_eq!(app.backend_label, "USB");
+        assert_eq!(claims.get(), 1, "exactly one live handle after recovery");
         assert!(
             app.status.starts_with("reconnected"),
             "status reports recovery, got {:?}",
@@ -1487,14 +1717,175 @@ mod tests {
         assert!(app.frames_seen > 0, "meters flowing after reconnect");
     }
 
+    /// A recovery isn't proven by the handle opening — it's proven by meters flowing again. The
+    /// nastier post-resume state is a device that opens, accepts writes (toggles visibly work on the
+    /// hardware) and never streams; a plain reopen "succeeds" against it forever. When that happens
+    /// the second attempt escalates to a port reset instead of repeating the move that didn't work.
+    #[test]
+    fn a_reopen_that_never_streams_escalates_to_a_port_reset() {
+        let Rig {
+            mut app,
+            mode,
+            resets,
+            needs_reset,
+            ..
+        } = rig();
+        app.pump();
+        let streamed_before = app.frames_seen;
+        needs_reset.set(true);
+
+        // The resume: the stream stops, nothing errors.
+        mode.set(Mode::Silent);
+        app.last_stream_at = Some(Instant::now() - SILENCE_TIMEOUT);
+        app.pump(); // watchdog trips
+        app.pump(); // reopen — gentle first
+        assert_eq!(resets.get(), 0, "first recovery tries a plain reopen");
+        assert!(app.reconnect.is_none(), "the handle did open");
+
+        // ...but it's the stubborn state: writes land, meters never come back.
+        assert!(app.transport.send_dsp(&[0; 6]).is_ok(), "writes still work");
+        assert_eq!(app.frames_seen, streamed_before, "and yet no meters");
+
+        // Second strike. The reopened handle has never streamed, so it's the *startup* budget that
+        // has to run out this time — the short silence budget only applies to a stream that was
+        // running. This time it resets the port, and that's what fixes it.
+        app.last_stream_at = Some(Instant::now() - SILENCE_TIMEOUT);
+        app.pump();
+        assert_eq!(
+            resets.get(),
+            0,
+            "a stream that never started gets the long budget"
+        );
+        app.last_stream_at = Some(Instant::now() - STREAM_START_TIMEOUT);
+        app.pump(); // watchdog trips again
+        app.pump(); // reopen — now with a reset
+        assert_eq!(resets.get(), 1, "escalated after the gentle reopen failed");
+        assert!(
+            app.status.contains("port reset"),
+            "status says what it took, got {:?}",
+            app.status
+        );
+
+        app.pump();
+        assert!(app.frames_seen > 0, "meters flowing after the reset");
+
+        // A later, ordinary loss must not inherit the escalation — the stream did come back, so a
+        // plain reopen is the right first move again.
+        mode.set(Mode::Dead);
+        app.pump();
+        app.pump();
+        assert_eq!(
+            resets.get(),
+            1,
+            "escalation cleared by a recovery that streamed"
+        );
+    }
+
+    /// The launch-time flapping this watchdog used to cause. A cold SSL 12 answers the handshake at
+    /// once but doesn't start pushing meters for another 2.5-6 s (see [`STREAM_START_TIMEOUT`]).
+    /// Timing that first frame with the short silence budget declared the freshly opened device lost
+    /// before it had ever spoken, and the reopen just restarted the same wait — so the app connected,
+    /// dropped and reconnected several times, escalating to a USB port reset that re-enumerated the
+    /// device and made it cold all over again.
+    #[test]
+    fn a_slow_starting_stream_is_waited_out_not_torn_down() {
+        let Rig {
+            mut app,
+            mode,
+            opens,
+            resets,
+            ..
+        } = rig();
+        // A cold device: the handle is open and healthy, but no meters yet.
+        mode.set(Mode::Silent);
+        app.connect();
+
+        // Well past the silence budget — and, in the old code, past the point of no return.
+        app.last_stream_at = Some(Instant::now() - SILENCE_TIMEOUT);
+        app.pump();
+        assert!(
+            app.reconnect.is_none(),
+            "still waiting for the first meter, not reconnecting"
+        );
+        assert_eq!(
+            opens.get(),
+            0,
+            "no reopen while the stream is still starting"
+        );
+        assert_eq!(resets.get(), 0, "and certainly no port reset");
+        assert!(app.last_meter_at.is_none(), "nothing has streamed yet");
+
+        // The stream starts, late but within budget. From here the short budget takes over.
+        mode.set(Mode::Live);
+        app.pump();
+        assert!(app.frames_seen > 0, "meters flowing");
+        mode.set(Mode::Silent);
+        app.last_stream_at = Some(Instant::now() - SILENCE_TIMEOUT);
+        app.pump();
+        assert!(
+            app.reconnect.is_some(),
+            "once it has streamed, a 3s gap is a dead link again"
+        );
+    }
+
+    /// The suspend/resume case, and the one an error-driven check can't see: under USB persist the
+    /// handle survives the resume and keeps returning clean empty reads, so *nothing ever fails* —
+    /// the device has simply stopped talking. Sustained silence has to stand in for the error.
+    #[test]
+    fn sustained_silence_reconnects_even_though_nothing_errors() {
+        let Rig {
+            mut app,
+            mode,
+            opens,
+            claims,
+            ..
+        } = rig();
+        app.pump();
+        assert!(
+            app.last_stream_at.is_some(),
+            "watchdog armed by real traffic"
+        );
+
+        mode.set(Mode::Silent);
+        app.pump();
+        assert!(
+            app.reconnect.is_none(),
+            "a quiet tick is normal — must not trip the watchdog"
+        );
+
+        // Back-date the last frame past the timeout: the device has now been silent too long.
+        app.last_stream_at = Some(Instant::now() - SILENCE_TIMEOUT);
+        app.pump();
+        assert!(app.reconnect.is_some(), "silence treated as a dead link");
+        assert!(
+            app.status.contains("no meters"),
+            "status names the real symptom, got {:?}",
+            app.status
+        );
+        assert_eq!(claims.get(), 0, "the silent handle was dropped too");
+
+        app.pump(); // immediate first retry
+        assert_eq!(opens.get(), 1);
+        assert!(app.reconnect.is_none(), "reopened onto a talking device");
+
+        app.pump();
+        assert!(app.frames_seen > 0, "meters flowing again");
+    }
+
     /// While the device stays away, retries are throttled instead of spun, and the UI keeps
     /// reporting progress.
     #[test]
     fn failed_reopen_is_throttled_and_retried() {
-        let (mut app, dead, opens, reopen_ok) = flaky_app();
+        let Rig {
+            mut app,
+            mode,
+            opens,
+            present,
+            ..
+        } = rig();
         app.pump();
-        reopen_ok.set(false);
-        dead.set(true);
+        present.set(false);
+        mode.set(Mode::Dead);
 
         app.pump(); // notices the loss
         app.pump(); // immediate first attempt — and it fails
@@ -1513,7 +1904,7 @@ mod tests {
         assert_eq!(opens.get(), 1, "retries throttled to one per interval");
 
         // Once the device is back, the next due retry recovers.
-        reopen_ok.set(true);
+        present.set(true);
         app.reconnect.as_mut().unwrap().last_try = None; // pretend RECONNECT_INTERVAL elapsed
         app.pump();
         assert_eq!(opens.get(), 2);
@@ -1527,21 +1918,26 @@ mod tests {
     /// the reason lands in the status tail. Both go away once the device is back.
     #[test]
     fn reconnecting_state_is_visible_in_the_title_bar() {
-        let (mut app, dead, _opens, reopen_ok) = flaky_app();
+        let Rig {
+            mut app,
+            mode,
+            present,
+            ..
+        } = rig();
         app.pump();
         assert!(
             render_to_string(&app, 170, 54).contains("USB"),
             "healthy run shows the live backend tag"
         );
 
-        reopen_ok.set(false);
-        dead.set(true);
+        present.set(false);
+        mode.set(Mode::Dead);
         app.pump();
         let screen = render_to_string(&app, 170, 54);
         assert!(screen.contains("RECONNECTING"), "badge shown while dead");
         assert!(screen.contains("device lost"), "status explains why");
 
-        reopen_ok.set(true);
+        present.set(true);
         app.pump();
         assert!(
             !render_to_string(&app, 170, 54).contains("RECONNECTING"),
@@ -1553,11 +1949,9 @@ mod tests {
     /// behaviour, unchanged. (Belt-and-braces: the mock never actually errors.)
     #[test]
     fn no_reopen_hook_just_reports_the_error() {
-        let dead = Rc::new(Cell::new(true));
-        let mut app = App::new(Box::new(FlakyTransport {
-            inner: MockTransport::new(),
-            dead,
-        }));
+        let mode = Rc::new(Cell::new(Mode::Dead));
+        let claims = Rc::new(Cell::new(0u32));
+        let mut app = App::new(Box::new(FlakyTransport::open(&mode, &claims)));
         app.pump();
         assert!(app.reconnect.is_none(), "no recovery without a reopen hook");
         assert!(

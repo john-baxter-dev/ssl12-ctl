@@ -124,6 +124,18 @@ and reopens the device once it's back — then re-asserts the host-owned state (
 selections, links) and re-hydrates the device params, so you keep whatever was on screen including
 unsaved edits. Talkback is deliberately *not* re-armed across a reconnect.
 
+Detection can't rely on a transfer error, because on Linux there usually isn't one: USB persist
+(on by default) makes usbcore reset-resume the device and re-bind the *existing* handle, which then
+returns clean empty reads forever. So the TUI watches the meter stream instead — it runs
+continuously, and 3 s of nothing means the link is dead however healthy the handle looks. Powering
+the interface off is the other case, and that one does error immediately.
+
+Recovery escalates. A plain reopen (FTDI port-open, tile-init, version handshake) is tried first;
+if the device comes back but *still* never streams — writes land, toggles work on the hardware, and
+the meters stay dead — the next attempt resets the USB port, which is the programmatic equivalent of
+replugging it. The status line says which one it took. The control interface is a separate USB
+device from the audio function, so a reset doesn't interrupt playback.
+
 **Mix presets.** The mix is host-authoritative, so the TUI persists it: `s` (on the Mixer screen)
 saves to a TOML preset at `<config dir>/ssl12/mix.toml` (e.g. `~/.config/ssl12/mix.toml`), and it's
 loaded + pushed to the device on launch. The file is hand-editable — `source → { bus = dB }`, omit a

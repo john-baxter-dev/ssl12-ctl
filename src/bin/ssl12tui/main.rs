@@ -11,8 +11,15 @@
 //! Show the transport's bring-up diagnostics (FTDI-open report, keepalive warnings):
 //!   cargo run --bin ssl12tui -- --verbose
 //!
-//! A live device that goes away (suspend/resume re-enumerates it) is reopened automatically —
-//! the title bar shows `●RECONNECTING` until it's back, then host-owned state is re-asserted.
+//! A live device that goes away (suspend/resume re-enumerates it) is reopened automatically — the
+//! title bar shows `●RECONNECTING` until it's back, then host-owned state is re-asserted. The loss is
+//! caught either by a transfer error (device powered off) or by the meter stream going silent
+//! (suspend/resume, where the handle survives and nothing errors — see `app::SILENCE_TIMEOUT`).
+//!
+//! On a cold start the title bar shows `●STARTING` for a few seconds first: the device answers the
+//! handshake immediately but takes 2.5-6 s to begin pushing meters (see `app::STREAM_START_TIMEOUT`).
+//! Note the device re-enumerates ~5 s after the last client exits — its keepalive watchdog — so a
+//! launch that follows a previous session by more than that always meets a cold device.
 //!
 //! Tab cycles screens. Meters: display only (c clears peak/clip holds). Inputs: ↑/↓/←/→ select,
 //! Space toggle, p stereo-link the selected analogue pair (1-2 / 3-4). Mixer: ↑/↓/←/→ select cell,
@@ -100,8 +107,15 @@ fn open_transport(force_mock: bool) -> (Box<dyn Transport>, Option<ReopenFn>) {
         {
             match ssl12_ctl::device::Ssl12::open() {
                 Ok(dev) => {
-                    let reopen: ReopenFn = Box::new(|| {
-                        ssl12_ctl::device::Ssl12::open()
+                    let reopen: ReopenFn = Box::new(|reset| {
+                        // `reset` is the app escalating after a plain reopen failed to bring the
+                        // meter stream back — see `App::escalate_reset`.
+                        let opened = if reset {
+                            ssl12_ctl::device::Ssl12::open_reset()
+                        } else {
+                            ssl12_ctl::device::Ssl12::open()
+                        };
+                        opened
                             .map(|d| Box::new(d) as Box<dyn Transport>)
                             .map_err(|e| e.to_string())
                     });
