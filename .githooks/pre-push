@@ -1,0 +1,31 @@
+#!/bin/sh
+# Pre-push gate: run the two CI jobs that are cheap enough to run locally, so a red build is
+# caught before it's public rather than in the Actions tab afterwards.
+#
+# This deliberately does NOT reproduce all of CI. It skips the six-way feature matrix and the
+# MSRV check, both of which are too slow for a push. What it covers is the failure mode that
+# actually happens: a warning or a formatting slip in code that built fine locally.
+#
+# The `RUSTFLAGS` line is the important part. CI sets `-D warnings`, a plain local `cargo clippy`
+# doesn't — so lints that are advisory at the desk are hard errors in CI. Without this the hook
+# would pass on exactly the pushes it exists to stop.
+#
+# Enabled per-clone (hooks aren't version-controlled), so a fresh clone needs:
+#     git config core.hooksPath .githooks
+# Bypass for a genuine emergency with `git push --no-verify`.
+
+set -e
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "pre-push: cargo not found, skipping checks" >&2
+    exit 0
+fi
+
+# `--locked` matches CI, and fails if Cargo.lock is stale — which is itself a CI failure.
+echo "pre-push: cargo fmt --all --check"
+cargo fmt --all --check
+
+echo "pre-push: cargo clippy --all-targets --all-features --locked (warnings are errors)"
+RUSTFLAGS="-D warnings" cargo clippy --all-targets --all-features --locked
+
+echo "pre-push: ok"

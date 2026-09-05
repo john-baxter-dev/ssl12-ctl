@@ -39,6 +39,17 @@ cargo build --release
 No system libraries required — the USB backend ([`nusb`](https://crates.io/crates/nusb)) is pure
 Rust, talking to the kernel directly (usbfs on Linux, WinUSB on Windows, IOKit on macOS).
 
+CI runs clippy + tests across the feature matrix, `cargo fmt --check`, and an MSRV build. There's a
+pre-push hook covering the two cheap ones locally; git doesn't version-control hooks, so enable it
+per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+It runs `cargo fmt --all --check` and clippy with `-D warnings` (matching CI — a plain local clippy
+only *warns*, so a green desk run isn't a green CI run). `git push --no-verify` bypasses it.
+
 ### Linux permissions (udev)
 
 By default opening the device needs `sudo`. To get no-sudo access, install a udev rule that grants
