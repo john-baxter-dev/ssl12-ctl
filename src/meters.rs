@@ -130,9 +130,11 @@ pub fn parse(dsp_payload: &[u8]) -> Option<MeterUpdate> {
     let offset = u16::from_le_bytes([dsp_payload[4], dsp_payload[5]]);
     let size = u16::from_le_bytes([dsp_payload[6], dsp_payload[7]]) as usize;
     let samples = dsp_payload[8..]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .take(size)
-        .map(|c| decode_sample(u16::from_le_bytes([c[0], c[1]])))
+        .map(|c| decode_sample(u16::from_le_bytes(*c)))
         .collect();
     Some(MeterUpdate {
         table,

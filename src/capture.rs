@@ -256,8 +256,10 @@ fn decode_value(code: u16, body: &[u8]) -> Value {
                 let offset = u16::from_le_bytes([body[2], body[3]]);
                 let size = u16::from_le_bytes([body[4], body[5]]);
                 let samples = body[6..]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect();
                 Value::Meter {
                     table,
